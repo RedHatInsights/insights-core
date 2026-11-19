@@ -178,7 +178,12 @@ class InsightsConnection(object):
             # workaround for a workaround for a workaround
             base_url_base = self.base_url.split('/platform')[0]
             self.branch_info_url = base_url_base + '/v1/branch_info'
-        self.inventory_url = self.api_url + "/inventory/v1"
+        if self.config.legacy_upload:
+            # The classic root has no inventory of its own; it is served
+            # under /platform (CCT-2662).
+            self.inventory_url = self.base_url + '/platform/inventory/v1'
+        else:
+            self.inventory_url = self.api_url + '/inventory/v1'
 
         self.authmethod = self.config.authmethod
         self.systemid = self.config.systemid or None
@@ -738,6 +743,14 @@ class InsightsConnection(object):
             # Network error returns False
             return False
         else:
+            # IoP answers GET /v1/systems with 404, which used to delete a
+            # valid local registration (CCT-2662). Trust the local marker
+            # only there; a 200 keeps the old path. That applies to a 404
+            # whose body cannot be parsed too: whether the body parses is
+            # not a registration signal, and None is not an option because
+            # the legacy wrapper reads it as "not registered".
+            trust_marker = (res.status_code == 404 and
+                            os.path.isfile(constants.registered_files[0]))
             try:
                 # check the 'unregistered_at' key of the response
                 unreg_status = json.loads(res.content).get('unregistered_at', 'undefined')
@@ -745,9 +758,21 @@ class InsightsConnection(object):
                 self.config.account_number = json.loads(res.content).get('account_number', 'undefined')
             except ValueError:
                 # bad response, no json object
+                if trust_marker:
+                    logger.debug(
+                        "Registration marker present; not treating a 404 with "
+                        "an unreadable body as unregistered."
+                    )
+                    return True
                 return False
             if unreg_status == 'undefined':
                 # key not found, machine not yet registered
+                if trust_marker:
+                    logger.debug(
+                        "Registration marker present; not treating a missing "
+                        "unregistered_at as unregistered."
+                    )
+                    return True
                 return None
             elif unreg_status is None:
                 # unregistered_at = null, means this machine IS registered
@@ -757,6 +782,57 @@ class InsightsConnection(object):
                 # This is done for legacy servers that responded with the timestamp of disconnection
                 # TODO: consider to remove this condition
                 return unreg_status
+
+    def _host_by_subscription_manager_id(self):
+        '''
+        Inventory host for this subscription, if there is exactly one.
+        RHSM creates the host with a nil insights_id, so the lookup by
+        machine id misses until that is filled in (CCT-2662).
+
+            dict    one host
+            False   none, or more than one
+            None    connection, API or parsing error
+        '''
+        subman_id = _get_rhsm_identity()
+        if not subman_id:
+            # No identity and an unreadable identity are different things:
+            # only the first one means there is no host to find, so a
+            # consumer certificate that exists but cannot be read must not
+            # read as "not registered".
+            if (os.path.exists(rhsmCertificate.certpath()) or
+                    os.path.exists(rhsmCertificate.keypath())):
+                logger.debug(
+                    'Subscription-manager identity is present but could not be read.')
+                return None
+            return False
+        try:
+            res = self.get(
+                self.inventory_url + '/hosts?subscription_manager_id=' + subman_id)
+        except REQUEST_FAILED_EXCEPTIONS as e:
+            _api_request_failed(e)
+            return None
+        if res.status_code != 200:
+            # An error is not a missing host: callers delete the local
+            # registration on False (CCT-2662). The collection answers
+            # 200 with total 0 when nothing matches, so a 404 here is a
+            # routing error, not an absent host.
+            logger.debug('Inventory lookup by subscription failed: %s %s',
+                         res.status_code, res.text)
+            return None
+        try:
+            body = json.loads(res.content)
+        except ValueError:
+            return None
+        if not isinstance(body, dict):
+            logger.debug('Unexpected Inventory response body: %s', type(body).__name__)
+            return None
+        results = body.get('results')
+        if not isinstance(results, list):
+            logger.debug('Unexpected Inventory results: %s', type(results).__name__)
+            return None
+        if len(results) != 1:
+            return False
+        return results[0]
 
     def _fetch_system_by_machine_id(self):
         '''
@@ -771,31 +847,32 @@ class InsightsConnection(object):
             return False
         machine_id = generate_machine_id()
         try:
-            # [circus music]
-            if self.config.legacy_upload:
-                url = self.base_url + '/platform/inventory/v1/host_exists?insights_id=' + machine_id
-            else:
-                url = self.inventory_url + '/host_exists?insights_id=' + machine_id
+            url = self.inventory_url + '/host_exists?insights_id=' + machine_id
             res = self.get(url)
         except REQUEST_FAILED_EXCEPTIONS as e:
             _api_request_failed(e)
             return None
-        try:
-            if (self.handle_fail_rcs(res)):
+        if (self.handle_fail_rcs(res)):
+            return None
+        if res.status_code in (404, 409):
+            # The insights id can still be the nil UUID, so a miss is not
+            # proof of unregistration: ask the subscription. A 404 body is
+            # not necessarily JSON, so nothing is parsed here.
+            try:
+                logger.debug(json.loads(res.content)['detail'])
+            except Exception as e:
+                logger.debug(e)
+            host = self._host_by_subscription_manager_id()
+            if host is None:
                 return None
+            return host
+        try:
             res_json = json.loads(res.content)
-            res_json['insights_id'] = machine_id
         except ValueError as e:
             logger.error(e)
             logger.error('Could not parse response body.')
             return None
-        if res.status_code == 404 or res.status_code == 409:
-            try:
-                logger.debug(res_json['detail'])
-            except Exception as e:
-                logger.debug(e)
-            return False
-
+        res_json['insights_id'] = machine_id
         return res_json
 
     def api_registration_check(self):
@@ -1035,6 +1112,13 @@ class InsightsConnection(object):
             url = self.api_url + '/v1/systems/' + machine_id
 
             res = self.get(url)
+            if res.status_code in (404, 409):
+                # Classic has no record of this machine id: the host only
+                # exists in Inventory (CCT-2662). Update it there instead
+                # of telling the user the host is not registered.
+                logger.debug('Classic system lookup missed; using Inventory.')
+                return self._set_inventory_field('display_name', display_name,
+                                                 'display name')
             old_display_name = json.loads(res.content).get('display_name', None)
             if display_name == old_display_name:
                 logger.debug('Display name unchanged: %s', old_display_name)
@@ -1062,82 +1146,114 @@ class InsightsConnection(object):
             # can't connect, run connection test
             return False
 
-    def set_display_name(self, display_name):
+    def _registered_locally(self):
         '''
-        Set display name of a system independently of upload.
+        Report whether this host has a local .registered marker, logging
+        the --register hint when it does not.
         '''
-        if self.config.legacy_upload:
-            return self._legacy_set_display_name(display_name)
+        if os.path.isfile(constants.registered_files[0]):
+            return True
+        logger.error("This host is unregistered. "
+                     "Use --register to register this host.\n"
+                     "# insights-client --register")
+        return False
 
+    def _set_inventory_field(self, field, value, label):
+        '''
+        Update one field of this host in Inventory.
+
+            True    updated
+            False   rejected, unregistered, or the API could not be reached
+            None    the host is not in Inventory
+        '''
+        # Both --display-name and --ansible-host reach Inventory through
+        # this helper, and neither may touch the record subscription-manager
+        # created for a system insights-client considers unregistered.
+        if not self._registered_locally():
+            return False
         system = self._fetch_system_by_machine_id()
         if not system:
             if machine_id_exists() or os.path.exists(constants.registered_files[0]):
-                logger.error("Could not update display name.\n"
+                logger.error("Could not update %s.\n"
                              "The system was not found in Inventory. Please, register the system again:\n"
-                             "# insights-client --register")
+                             "# insights-client --register", label)
             return system
-        inventory_id = system['id']
 
-        req_url = self.inventory_url + '/hosts/' + inventory_id
         try:
-            res = self.patch(req_url, json={'display_name': display_name})
+            res = self.patch(self.inventory_url + '/hosts/' + system['id'],
+                             json={field: value})
         except REQUEST_FAILED_EXCEPTIONS as e:
             _api_request_failed(e)
             return False
         if (self.handle_fail_rcs(res)):
-            logger.error('Could not update display name.')
+            logger.error('Could not update %s.', label)
             return False
-        logger.info('Display name updated to ' + display_name + '.')
+        logger.info('%s updated to %s.', label[0].upper() + label[1:], value)
         return True
+
+    def set_display_name(self, display_name):
+        '''
+        Set display name of a system independently of upload.
+
+        Only a registered system can be renamed. Inventory holds the host
+        subscription-manager created before the first upload is processed
+        (CCT-2662), so a host that is missing from the classic API must not
+        have its name changed through the Inventory fallback unless the
+        client is registered locally.
+        '''
+        # Checked before the classic lookup so an unregistered host is
+        # rejected without any API call; the shared helper re-checks it
+        # for the Inventory fallback.
+        if not self._registered_locally():
+            return False
+        if self.config.legacy_upload:
+            return self._legacy_set_display_name(display_name)
+        return self._set_inventory_field('display_name', display_name,
+                                         'display name')
 
     def set_ansible_host(self, ansible_host):
         '''
         Set Ansible hostname of a system independently of upload.
         '''
-        system = self._fetch_system_by_machine_id()
-        if not system:
-            if machine_id_exists() or os.path.exists(constants.registered_files[0]):
-                logger.error("Could not update Ansible hostname.\n"
-                             "The system was not found in Inventory. Please, register the system again:\n"
-                             "# insights-client --register")
-            return system
-        inventory_id = system['id']
-
-        req_url = self.inventory_url + '/hosts/' + inventory_id
-        try:
-            res = self.patch(req_url, json={'ansible_host': ansible_host})
-        except REQUEST_FAILED_EXCEPTIONS as e:
-            _api_request_failed(e)
-            return False
-        if (self.handle_fail_rcs(res)):
-            logger.error('Could not update Ansible hostname.')
-            return False
-        logger.info('Ansible hostname updated to ' + ansible_host + '.')
-        return True
+        return self._set_inventory_field('ansible_host', ansible_host,
+                                         'Ansible hostname')
 
     def get_diagnosis(self):
         '''
             Reach out to the platform and fetch a diagnosis.
             Spirtual successor to --to-json from the old client.
         '''
-        if not self._fetch_system_by_machine_id():
+        system = self._fetch_system_by_machine_id()
+        if not system:
             logger.error("Could not get diagnosis data.\n"
                          "This host is not registered. Use --register to register this host:\n"
                          "# insights-client --register")
             return False
 
-        # this uses machine id as identifier instead of inventory id
-        diag_url = self.base_url + '/remediations/v1/diagnosis/' + generate_machine_id()
+        # Remediations keys this by the insights_id Inventory has stored.
+        # While that is still the nil UUID, the local machine-id 404s
+        # with an empty body.
+        diag_id = generate_machine_id()
+        if system.get('insights_id'):
+            diag_id = system['insights_id']
+        diag_url = self.base_url + '/remediations/v1/diagnosis/' + diag_id
         try:
             res = self.get(diag_url)
         except (requests.ConnectionError, requests.Timeout) as e:
             _api_request_failed(e)
             return False
-        if (self.handle_fail_rcs(res)):
-            logger.error('Unable to get diagnosis data: %s %s',
-                         res.status_code, res.text)
-            return None
-        return res.json()
+        # handle_fail_rcs still runs for 401 and 412. A non-200, including
+        # the empty IoP 404, is not parsed.
+        failed = self.handle_fail_rcs(res)
+        if res.status_code == requests.codes.OK and not failed:
+            try:
+                return res.json()
+            except ValueError:
+                # 200, but the body is not JSON
+                pass
+        logger.error('Unable to get diagnosis data: %s %s',
+                     res.status_code, res.text)
+        return None
 
     def get_advisor_report(self):
         '''
@@ -1154,8 +1270,15 @@ class InsightsConnection(object):
             return None
 
         host_details = json.loads(res.content)
+        payload = res.content
         if host_details["total"] < 1:
-            _host_not_found()
+            host = self._host_by_subscription_manager_id()
+            if host is None:
+                return None
+            if not host:
+                _host_not_found()
+            host_details = {"total": 1, "results": [host]}
+            payload = json.dumps(host_details).encode("utf-8")
         if host_details["total"] > 1:
             raise Exception("Error: multiple hosts detected (insights_id = %s). "
                             "To fix this error, unregister this host first and then register again.\n"
@@ -1169,18 +1292,28 @@ class InsightsConnection(object):
 
         host_id = host_details["results"][0]["id"]
         with open("/var/lib/insights/host-details.json", mode="w+b") as f:
-            f.write(res.content)
+            f.write(payload)
             logger.debug("Wrote \"/var/lib/insights/host-details.json\"")
 
         if self.config.legacy_upload:
             url = self.base_url + "/v1/system/%s" % host_id
+            # legacy keeps the document and the reports under different roots
+            reports_url = self.base_url + "/platform/insights/v1/system/%s/reports/" % host_id
         else:
             url = self.base_url + "/insights/v1/system/%s" % host_id
+            reports_url = url + '/reports/'
         res = self.get(url)
-        if res.status_code not in [requests.codes.OK, requests.codes.NOT_MODIFIED]:
-            return None
+        if res.status_code in [requests.codes.OK, requests.codes.NOT_MODIFIED]:
+            return json.loads(res.content)
 
-        return json.loads(res.content)
+        # The system document 404s until Advisor has indexed the host.
+        # The reports collection is the result --check-results needs.
+        if res.status_code != requests.codes.NOT_FOUND:
+            return None
+        reports = self.get(reports_url)
+        if reports.status_code not in [requests.codes.OK, requests.codes.NOT_MODIFIED]:
+            return None
+        return json.loads(reports.content)
 
     def get_latest_advisor_report(self):
         '''
