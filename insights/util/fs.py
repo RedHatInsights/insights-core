@@ -2,7 +2,7 @@ import errno
 import hashlib
 import os
 
-from insights.util import subproc
+from insights.util import deprecated, subproc
 
 
 def read_in_chunks(file_object, chunk_size=1024):
@@ -32,9 +32,21 @@ def file_as_blockiter(afile, blocksize=65536):
 
 
 def sha256(path):
+    """
+    .. warning::
+        This function is deprecated, please use :func:`sha384` instead.
+    """
+    deprecated(sha256, "Use the sha384() function instead.", "3.9.0")
     with open(path, "rb") as f:
         block_iter = file_as_blockiter(f)
         hasher = hashlib.sha256()
+        return hash_bytestr_iter(block_iter, hasher)
+
+
+def sha384(path):
+    with open(path, "rb") as f:
+        block_iter = file_as_blockiter(f)
+        hasher = hashlib.sha384()
         return hash_bytestr_iter(block_iter, hasher)
 
 
