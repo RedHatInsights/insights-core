@@ -18,7 +18,7 @@ from insights import make_fail, make_pass
 from insights.specs import Specs
 from insights.core.cluster import ClusterMeta
 from insights.core.plugins import fact, rule
-from insights.util.fs import sha256
+from insights.util.fs import sha384
 
 # Jinja template to use for make_pass
 SUCCESS_TEMPLATE = """
@@ -41,18 +41,18 @@ CONTENT = {
 
 
 @fact(Specs.ntp_conf)
-def ntp_sha256(ntp):
+def ntp_sha384(ntp):
     """ datasource object: Datasource for the ntp.conf spec """
-    return {"sha": sha256(ntp.path)}
+    return {"sha": sha384(ntp.path)}
 
 
-@rule(ntp_sha256, ClusterMeta, cluster=True)
+@rule(ntp_sha384, ClusterMeta, cluster=True)
 def report(shas, meta):
     """
     Cluster rule to compare ntp.conf files across a cluster
 
     ``shas`` is a Pandas DataFrame for the facts for each host
-    by the fact ``ntp_sha256``.  See
+    by the fact ``ntp_sha384``.  See
     https://pandas.pydata.org/pandas-docs/stable/api.html#dataframe
     for information on available attributes and methods.
 
@@ -62,7 +62,7 @@ def report(shas, meta):
     information provided in the toplolgy file.
 
     Arguments:
-        shas (pandas.DataFrame): Includes facts from ``ntp_sha256``
+        shas (pandas.DataFrame): Includes facts from ``ntp_sha384``
             fact with column "sha" and one row per host in the cluster.
         meta (dict): Keys are the sections in the topology file and
             values are a list of the values in the section.
