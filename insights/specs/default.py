@@ -47,6 +47,7 @@ from insights.specs.datasources import (
     aws,
     awx_manage,
     azure,
+    crau_query as crau_query_ds,
     client_metadata,
     cloud_init,
     corosync as corosync_ds,
@@ -237,6 +238,7 @@ class DefaultSpecs(Specs):
     cpuinfo = simple_file("/proc/cpuinfo")
     cpupower_frequency_info = simple_command("/usr/bin/cpupower -c all frequency-info")
     cpuset_cpus = simple_file("/sys/fs/cgroup/cpuset/cpuset.cpus")
+    crau_query = crau_query_ds.latest_audit_log
     cron_daily_rhsmd = simple_file("/etc/cron.daily/rhsmd")
     cron_foreman = simple_file("/etc/cron.d/foreman")
     cron_log = simple_file("/var/log/cron")
