@@ -20,6 +20,10 @@ DEFAULT_SHELL_TIMEOUT = 10
 _SAFE_USERNAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 """ Pattern: allow-list of characters permitted in a username used in a command. """
 
+_SYSTEM_COMMAND_OWNER = 0
+
+_SYSTEM_COMMAND_UMASK = stat.S_IWGRP | stat.S_IWOTH  # 0o022
+
 
 def is_safe_username(name):
     """
@@ -43,10 +47,61 @@ def is_safe_username(name):
     return bool(name) and bool(_SAFE_USERNAME.fullmatch(name))
 
 
+def _get_path_chain(path):
+    """
+    Return all parent paths of a path and the path itself, from the root path on.
+    """
+    chain = [path]
+    current = path
+    parent = os.path.dirname(current)
+    while current != parent:
+        chain.append(parent)
+        current = parent
+        parent = os.path.dirname(current)
+
+    return reversed(chain)
+
+
+def _get_system_command_path(ctx, cmd):
+    """Get a real system command path for a command name or path.
+
+    For a command name or path, return the real path of the corresponding system command if one
+    exists, or ``None`` otherwise. A system command is considered one whose real path and all its
+    parents are owned by UID 0 (root) and not writable by group and others.
+    """
+    try:
+        cmd_prefix = cmd.split(None, 1)[0]
+        output_lines = ctx.shell_out(
+            "/usr/bin/which {0}".format(cmd_prefix), timeout=DEFAULT_SHELL_TIMEOUT
+        )
+        absolute_path = output_lines[0] if output_lines else None
+
+        # os.path.realpath() does not support the 'strict' parameter in old Python versions
+        real_path = os.path.realpath(absolute_path)
+
+        # real_path may be invalid or still contain symlinks if the file system changed in the
+        # meantime; skip such paths; only root can cause an unsafe path to pass the next checks
+        chain = _get_path_chain(real_path)
+        for path in chain:
+            st = os.lstat(path)
+            if (
+                stat.S_ISLNK(st.st_mode) or
+                st.st_uid != _SYSTEM_COMMAND_OWNER or
+                st.st_mode & _SYSTEM_COMMAND_UMASK
+            ):
+                return None
+    except Exception:
+        # FIXME: this makes troubleshooting really difficult
+        return None
+
+    return real_path
+
+
 def get_running_commands(ps, ctx, commands):
     """
-    Search for a list of commands in Ps combiner output and returns the full path
-    to the command
+    Search for a list of commands in Ps combiner output and returns the real path to the command.
+    Only system commands are returned. A system command is one whose real path and all its parent
+    directories are owned by root and not writable by group and others.
 
     Arguments:
         ps: Ps combiner object
@@ -54,7 +109,7 @@ def get_running_commands(ps, ctx, commands):
         commands(list): List of commands to search for in ps output
 
     Returns:
-        list: List of the full command paths of the all ``command``.
+        list: List of the real command paths of all the ``commands``.
 
     Raises:
         TypeError: Raised when ``commands`` args is not a list
@@ -70,14 +125,9 @@ def get_running_commands(ps, ctx, commands):
 
     ret = set()
     for cmd in set(p['COMMAND'] for p in ps_cmds):
-        try:
-            cmd_prefix = cmd.split(None, 1)[0]
-            which = ctx.shell_out(
-                "/usr/bin/which {0}".format(cmd_prefix), timeout=DEFAULT_SHELL_TIMEOUT
-            )
-        except Exception:
-            continue
-        ret.add(which[0]) if which else None
+        real_path = _get_system_command_path(ctx, cmd)
+        if real_path:
+            ret.add(real_path)
     return sorted(ret)
 
 
