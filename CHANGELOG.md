@@ -3,6 +3,10 @@
 
 ## [Unreleased](https://github.com/RedHatInsights/insights-core/tree/HEAD)
 
+# [insights-core-3.8.9](https://github.com/RedHatInsights/insights-core/releases/tag/insights-core-3.8.9) (2026-12-15)
+
+- fix: Skip non-system commands in get_running_commands() (CVE-2026-85041) 
+
 # [insights-core-3.8.8](https://github.com/RedHatInsights/insights-core/releases/tag/insights-core-3.8.8) (2026-11-20)
 
 - chore(spec): disable insights.specs.datasources for default data collection ([PR 4847](https://github.com/RedHatInsights/insights-core/pull/4847))
