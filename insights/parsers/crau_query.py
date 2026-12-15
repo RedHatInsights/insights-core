@@ -2,24 +2,20 @@
 ``crau-query`` Crypto-Auditing Event Log
 ========================================
 
-Parser for the ``crau_query`` spec, provided by the
+Parser for the output of the ``crau_query`` spec, provided by the
 :func:`insights.specs.datasources.crau_query.latest_audit_log` datasource.
 
 The ``crau-query`` command reads the crypto-auditing event log written by the
 ``crau-agent`` daemon (``/var/log/crypto-auditing/audit.cborseq``) and prints
 a JSON array of contexts recorded by the USDT probe points instrumented in
-cryptographic libraries such as GnuTLS.  The datasource flattens each context
-and span into a self-contained record, one JSON object per line, reduced by
-the filters defined for the spec, starting from the latest context and capped
-at 200 records.
+cryptographic libraries such as GnuTLS. The datasource keeps the events of
+the last 24 hours whose contexts or spans match the filters defined for the
+spec, starting from the latest context and capped at 200 contexts and spans.
 
 CrauQuery - command ``crau-query --since '24 hours ago'``
 ---------------------------------------------------------
 """
-import json
-
-from insights import Parser, parser
-from insights.core.exceptions import ParseException
+from insights import JSONParser, parser
 from insights.specs import Specs
 
 # Wire codes of the ``tls::protocol_version`` event, as negotiated on the
@@ -39,35 +35,31 @@ TLS_PROTOCOL_VERSIONS = {
 
 
 @parser(Specs.crau_query)
-class CrauQuery(Parser):
+class CrauQuery(JSONParser):
     """
     Class for parsing the output of the
     :func:`insights.specs.datasources.crau_query.latest_audit_log`
     datasource.
 
-    The output is one flattened JSON object per line.  Each line holds one
-    recorded context or span: its ``context`` and ``origin`` ids, the
-    ``executable`` that performed the operation, the ``start`` and ``end``
-    times, its ``events`` dictionary, and the ``context`` id of the enclosing
-    span as ``parent`` (``null`` for root contexts).  The ``events``
-    dictionary always contains a ``name`` key and may contain additional
-    event keys namespaced as ``<library>::<field>``, e.g.
-    ``tls::protocol_version``.
-
-    Because every line is an independent record, an unparsable line is
-    skipped without affecting the rest of the data.
+    The output is a JSON array of the contexts recorded in the last 24
+    hours that match the filters of the spec, newest first and capped at
+    200 contexts and spans. Each context holds the events recorded for one
+    operation of an instrumented executable, optionally with nested
+    ``spans`` for its matching sub-operations. The ``events`` dictionary
+    always contains a ``name`` key and may contain additional event keys
+    namespaced as ``<library>::<field>``, e.g. ``tls::protocol_version``.
 
     Typical output of this command::
 
-        {"context": "68a2e60f95765e29fbb951313e873079", "origin": "63cbea55b45c409d713de2b5da007ec4a717acd9", "executable": "gnutls-cli", "start": 1790151001.942579, "end": 1790151001.942579, "events": {"name": "tls::handshake_client", "tls::protocol_version": 770}, "parent": null}
-        {"context": "9af3939c1656ed52233d86128e2588fd", "origin": "63cbea55b45c409d713de2b5da007ec4a717acd9", "executable": "gnutls-serv", "start": 1790151001.9429486, "end": 1790151001.9429486, "events": {"name": "tls::handshake_server", "tls::protocol_version": 770}, "parent": null}
-        {"context": "5b37bf7a8ee8db80561700d67c2925e5", "origin": "63cbea55b45c409d713de2b5da007ec4a717acd9", "executable": "gnutls-serv", "start": 1790151001.94301, "end": 1790151001.94305, "events": {"name": "tls::key_exchange", "tls::curve": "x25519"}, "parent": "9af3939c1656ed52233d86128e2588fd"}
+        [
+        {"context": "68a2e60f95765e29fbb951313e873079", "origin": "63cbea55b45c409d713de2b5da007ec4a717acd9", "executable": "gnutls-cli", "start": 1790151001.942579, "end": 1790151001.942579, "events": {"name": "tls::handshake_client", "tls::protocol_version": 770}, "spans": [{"context": "5b37bf7a8ee8db80561700d67c2925e5", "origin": "63cbea55b45c409d713de2b5da007ec4a717acd9", "executable": "gnutls-cli", "start": 1790151001.94301, "end": 1790151001.94305, "events": {"name": "tls::key_exchange", "tls::group": 29}}]},
+        {"context": "9af3939c1656ed52233d86128e2588fd", "origin": "63cbea55b45c409d713de2b5da007ec4a717acd9", "executable": "gnutls-serv", "start": 1790151001.9429486, "end": 1790151001.9429486, "events": {"name": "tls::handshake_server", "tls::protocol_version": 770}}
+        ]
 
     Attributes:
-        data (list): The list of recorded contexts and spans as
-            dictionaries, newest first.
+        data (list): The list of root contexts as dictionaries.
 
-    An empty list means the crypto-auditing agent is enabled and no event
+    An empty list means the crypto-auditing agent is enabled but no event
     matched the filters of the spec within the queried time window; the
     parser is still emitted with empty ``data`` in that case.
 
@@ -75,15 +67,13 @@ class CrauQuery(Parser):
         >>> type(crau_query)
         <class 'insights.parsers.crau_query.CrauQuery'>
         >>> len(crau_query.data)
-        3
+        2
         >>> crau_query.data[0]['executable']
         'gnutls-cli'
         >>> crau_query.data[1]['events']['tls::protocol_version']
         770
-        >>> len(crau_query.roots())
-        2
-        >>> crau_query.data[2]['parent']
-        '9af3939c1656ed52233d86128e2588fd'
+        >>> len(list(crau_query.iter_spans()))
+        3
         >>> [s['events']['tls::protocol_version']
         ...  for s in crau_query.spans_with_event('tls::protocol_version')]
         [770, 770]
@@ -95,53 +85,28 @@ class CrauQuery(Parser):
         0
     """
 
-    def parse_content(self, content):
-        self.data = []
-        invalid = 0
-        for line in content:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                item = json.loads(line)
-            except ValueError:
-                invalid += 1
-                continue
-            if isinstance(item, dict):
-                self.data.append(item)
-            else:
-                invalid += 1
-        if not self.data and invalid:
-            raise ParseException("No parsable record: {0} bad lines.".format(invalid))
-
     def iter_spans(self):
         """
-        Iterates over all recorded contexts and spans, in the recorded
-        order (newest first).
+        Iterates over all root contexts and their nested spans, depth-first.
 
         Returns:
-            (generator): Every recorded context and span as a dictionary.
+            (generator): Every context and span as a dictionary.
         """
-        return iter(self.data)
-
-    def roots(self):
-        """
-        Lists the recorded root contexts, i.e. the records without a parent.
-
-        Returns:
-            (list): The root context dictionaries.
-        """
-        return [s for s in self.data if not s.get('parent')]
+        stack = list(reversed(self.data))
+        while stack:
+            span = stack.pop()
+            yield span
+            stack.extend(reversed(span.get('spans', [])))
 
     def spans_with_event(self, event_name):
         """
-        Lists all recorded contexts and spans whose ``events`` dictionary
-        contains the given event key, e.g. ``tls::protocol_version``.
+        Lists all contexts and spans whose ``events`` dictionary contains the
+        given event key, e.g. ``tls::protocol_version``.
 
         Returns:
             (list): The matching context and span dictionaries.
         """
-        return [s for s in self.data if event_name in s.get('events', {})]
+        return [s for s in self.iter_spans() if event_name in s.get('events', {})]
 
     def get_role(self, span):
         """

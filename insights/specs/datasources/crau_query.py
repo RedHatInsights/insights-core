@@ -1,5 +1,5 @@
 """
-Custom datasource for ``crau-query`` command
+Custom datasources for ``crau-query`` command
 """
 
 import json
@@ -8,174 +8,159 @@ from insights.core.context import HostContext
 from insights.core.exceptions import SkipComponent
 from insights.core.filters import get_filters
 from insights.core.plugins import datasource
-from insights.core.spec_factory import DatasourceProvider
+from insights.core.spec_factory import DatasourceProvider, simple_command
 from insights.specs import Specs
-from insights.specs.datasources import DEFAULT_SHELL_TIMEOUT
 
 # Maximum number of contexts and spans to be recorded
 MAX_ITEMS = 200
 
-CRAU_QUERY_CMD = "/usr/bin/crau-query --since '24 hours ago'"
+
+class LocalSpecs(Specs):
+    """Local specs used only by crau_query datasources"""
+
+    # The output is a single JSON document, not line-oriented data, so it
+    # must not be split into lines: a line-split command spec backing a
+    # filterable datasource is pre-filtered line by line by the framework,
+    # which would destroy the JSON array before this datasource parses it.
+    crau_query_raw = simple_command(
+        "/usr/bin/crau-query --since '24 hours ago'", split=False)
+    """ Returns the raw crypto-auditing events of the last 24 hours """
 
 
-def _skip_ws(text, idx):
+def _filtered(item, filters):
     """
-    Skip the JSON whitespace starting at the given position.
+    Filter a context or span recursively.
+
+    The item is kept when its own fields match one of the filters, or when
+    any of its nested spans is kept; the kept ancestors of a matching span
+    are kept as well, so the parent-child structure stays connected. The
+    non-matching spans are dropped.
 
     Returns:
-        (int): The position of the next non-whitespace character.
+        (dict): The filtered copy of the item, or None when neither the
+            item nor any of its spans matches.
     """
-    while idx < len(text) and text[idx] in ' \t\n\r':
-        idx += 1
-    return idx
+    own = dict(item)
+    kept_spans = []
+    for span in own.pop('spans', None) or []:
+        kept = _filtered(span, filters)
+        if kept is not None:
+            kept_spans.append(kept)
+    if not any(f in json.dumps(own) for f in filters) and not kept_spans:
+        return None
+    if kept_spans:
+        own['spans'] = kept_spans
+    return own
 
 
-def _iter_contexts(text):
+def _count(item):
     """
-    Decode the elements of a JSON array one by one, so the parsed data
-    stays bounded for large outputs.
-
-    Yields:
-        (object): Each element of the JSON array.
-
-    Raises:
-        ValueError: When the text is not a well-formed JSON array.
+    Number of items (contexts and spans) in the filtered tree.
     """
-    decoder = json.JSONDecoder()
-    idx = _skip_ws(text, 0)
-    if idx >= len(text) or text[idx] != '[':
-        raise ValueError("not a JSON array")
-    idx = _skip_ws(text, idx + 1)
-    if idx < len(text) and text[idx] == ']':
-        return
-    while True:
-        context, idx = decoder.raw_decode(text, idx)
-        yield context
-        idx = _skip_ws(text, idx)
-        if idx >= len(text):
-            raise ValueError("unterminated array")
-        if text[idx] == ']':
-            return
-        if text[idx] != ',':
-            raise ValueError("unterminated array")
-        idx = _skip_ws(text, idx + 1)
+    return 1 + sum(_count(s) for s in item.get('spans') or [])
 
 
-def _flatten(item, parent):
+def _truncate(item, budget):
     """
-    Flatten a context or span into a self-contained record.
-
-    The nested ``spans`` are dropped; each span is flattened separately,
-    with the ``context`` id of the enclosing span as its ``parent``.
+    Trim the filtered tree in depth-first order to at most ``budget``
+    items, keeping the parents of any kept span.
 
     Returns:
-        (dict): The flattened record.
+        (tuple): The trimmed tree and the number of items it accounts for.
     """
-    return {
-        'context': item.get('context'),
-        'origin': item.get('origin'),
-        'executable': item.get('executable', ''),
-        'start': item.get('start'),
-        'end': item.get('end'),
-        'events': item.get('events') or {},
-        'parent': parent,
-    }
+    used = 1
+    kept = []
+    for span in item.pop('spans', []):
+        if used >= budget:
+            break
+        span, span_used = _truncate(span, budget - used)
+        kept.append(span)
+        used += span_used
+    if kept:
+        item['spans'] = kept
+    return item, used
 
 
-def _iter_items(context, parent=None):
-    """
-    Iterate the context and all its nested spans, depth-first, each
-    flattened with :func:`_flatten`.
-
-    Yields:
-        (dict): The context and each nested span as a flattened record,
-            with the ``context`` id of the enclosing span as ``parent``.
-    """
-    yield _flatten(context, parent)
-    for span in context.get('spans') or []:
-        yield from _iter_items(span, context.get('context'))
-
-
-@datasource(HostContext)
+@datasource(LocalSpecs.crau_query_raw, HostContext)
 def latest_audit_log(broker):
     """
     This datasource provides the crypto-auditing events of the last 24 hours,
     collected with the ``crau-query`` command and reduced by the filters
     defined for the ``crau_query`` spec.
 
-    The command is executed directly through the host context rather than
-    as a command spec: a command spec backing a filterable datasource is
-    pre-filtered line by line by the framework, which would destroy the
-    JSON array the datasource needs as a whole.
-
     The output of ``crau-query`` is a JSON array of contexts with nested
     spans (see :class:`insights.parsers.crau_query.CrauQuery` for the data
-    structure).  Each context and span is flattened into a self-contained
-    record serialized as a single line of JSON, with a ``parent`` key
-    holding the ``context`` id of the enclosing span (``null`` for root
-    contexts).  The records are emitted starting from the latest context,
-    and only the records whose line contains one of the filters are
-    collected, up to ``MAX_ITEMS`` records.
+    structure).  The events are recorded starting from the latest context;
+    a context or span is kept when its own fields match one of the filters,
+    or when any of its spans is kept, so the matching spans stay nested in
+    their enclosing contexts.  The total number of kept contexts and spans
+    is capped at ``MAX_ITEMS``.
 
     The spec is filterable: when no filters are defined for the
     ``crau_query`` spec, or when no record matches them, nothing is
     collected and the datasource is skipped.
 
-    Typical filters, matched as substrings against each record line::
+    Typical filters, matched as substrings against each flattened record line::
 
         '"tls::protocol_version": 770'
 
-    Typical content of the collected data, one JSON object per line::
+    Typical content of the collected data, a valid JSON array with one
+    context per line::
 
-        {"context": "68a2e60f95765e29fbb951313e873079", "origin": "63cbea55b45c409d713de2b5da007ec4a717acd9", "executable": "gnutls-cli", "start": 1790151001.942579, "end": 1790151001.942579, "events": {"name": "tls::handshake_client", "tls::protocol_version": 770}, "parent": null}
+        [
+        {"context": "68a2e60f95765e29fbb951313e873079", "origin": "63cbea55b45c409d713de2b5da007ec4a717acd9", "executable": "gnutls-cli", "start": 1790151001.942579, "end": 1790151001.942579, "events": {"name": "tls::handshake_client", "tls::protocol_version": 770}, "spans": [{"context": "5b37bf7a8ee8db80561700d67c2925e5", "origin": "63cbea55b45c409d713de2b5da007ec4a717acd9", "executable": "gnutls-cli", "start": 1790151001.94301, "end": 1790151001.94305, "events": {"name": "tls::key_exchange", "tls::group": 29}}]},
+        {"context": "9af3939c1656ed52233d86128e2588fd", "origin": "63cbea55b45c409d713de2b5da007ec4a717acd9", "executable": "gnutls-serv", "start": 1790151001.9429486, "end": 1790151001.9429486, "events": {"name": "tls::handshake_server", "tls::protocol_version": 770}}
+        ]
 
     Returns:
-        DatasourceProvider: One filtered record per line.
+        DatasourceProvider: The filtered contexts as a valid JSON array,
+            one context per line.
 
     Raises:
-        SkipComponent: When no filters are defined, the command fails or
-            returns nothing, the output is invalid JSON, or no record
-            matches the filters.
+        SkipComponent: When no filters are defined, the command output is
+            empty or invalid, or no record matches the filters.
     """
     filters = get_filters(Specs.crau_query)
     if not filters:
         raise SkipComponent("Filters not defined for crau_query.")
 
-    ret, raw_content = broker[HostContext].shell_out(
-        CRAU_QUERY_CMD, keep_rc=True, timeout=DEFAULT_SHELL_TIMEOUT
-    )
-    if ret != 0 or not raw_content:
+    raw_content = broker[LocalSpecs.crau_query_raw].content
+    if not raw_content:
         raise SkipComponent("Empty output.")
 
     try:
-        contexts = list(_iter_contexts('\n'.join(raw_content)))
+        contexts = json.loads(raw_content)
     except Exception:
         raise SkipComponent("Invalid JSON output.")
 
-    if not all(isinstance(c, dict) for c in contexts):
+    if not isinstance(contexts, list) or not all(isinstance(c, dict) for c in contexts):
         raise SkipComponent("Unexpected JSON output.")
 
     # Record from the latest context
     contexts.sort(key=lambda c: c.get('start') or 0, reverse=True)
 
-    lines = []
-    done = False
+    budget = MAX_ITEMS
+    kept = []
     for context in contexts:
-        for item in _iter_items(context):
-            line = json.dumps(item)
-            if any(f in line for f in filters):
-                lines.append(line)
-                if len(lines) >= MAX_ITEMS:
-                    done = True
-                    break
-        if done:
+        filtered = _filtered(context, filters)
+        if filtered is None:
+            continue
+        count = _count(filtered)
+        if count > budget:
+            filtered, count = _truncate(filtered, budget)
+            kept.append(filtered)
+            break
+        kept.append(filtered)
+        budget -= count
+        if budget <= 0:
             break
 
-    if not lines:
+    if not kept:
         raise SkipComponent("No record matched the filters.")
 
+    content = '[\n' + ',\n'.join(json.dumps(c) for c in kept) + '\n]'
     return DatasourceProvider(
-        content=lines,
+        content=content,
         relative_path='insights_datasources/crau_query',
         ds=Specs.crau_query,
         ctx=broker.get(HostContext),

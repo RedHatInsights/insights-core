@@ -6,14 +6,15 @@ from collections import defaultdict
 from unittest.mock import Mock
 
 from insights.core import filters
-from insights.core.context import HostContext
 from insights.core.exceptions import SkipComponent
 from insights.core.spec_factory import DatasourceProvider
 from insights.specs import Specs
 from insights.specs.datasources.crau_query import (
     MAX_ITEMS,
-    _iter_contexts,
-    _iter_items,
+    LocalSpecs,
+    _count,
+    _filtered,
+    _truncate,
     latest_audit_log,
 )
 
@@ -126,15 +127,15 @@ NOT_A_LIST = """
 """.strip()
 
 
-def _broker(content, rc=0):
-    ctx = Mock(spec=HostContext)
-    lines = content.splitlines() if content else []
-    ctx.shell_out = Mock(return_value=(rc, lines))
-    return {HostContext: ctx}
+def _broker(content):
+    # split=False delivers the command output as a single string
+    raw = Mock()
+    raw.content = content
+    return {LocalSpecs.crau_query_raw: raw}
 
 
 def _records(result):
-    return [json.loads(line) for line in result.content]
+    return json.loads('\n'.join(result.content))
 
 
 @pytest.fixture(autouse=True)
@@ -146,67 +147,70 @@ def teardown_filters():
     filters._CACHE.clear()
 
 
-def test_no_filters():
+def test_latest_audit_log_no_filters():
     with pytest.raises(SkipComponent):
         latest_audit_log(_broker(CRAU_QUERY_RAW))
 
 
-def test_root_context_matched():
-    # only the root context matches; every span is a separate record,
-    # so nothing else is recorded
+def test_latest_audit_log_root_context_matched():
     filters.add_filter(Specs.crau_query, '"tls::protocol_version": 770')
     result = latest_audit_log(_broker(CRAU_QUERY_RAW))
     assert isinstance(result, DatasourceProvider)
     assert result.relative_path == RELATIVE_PATH
-    records = _records(result)
-    assert len(records) == 1
-    assert records[0]['context'] == '68a2e60f95765e29fbb951313e873079'
-    assert records[0]['executable'] == 'gnutls-cli'
-    assert records[0]['events']['tls::protocol_version'] == 770
-    assert records[0]['parent'] is None
-    # one record per line, no line exceeds the cleaner's limit
-    assert all(len(line) < 1048576 for line in result.content)
+    kept = _records(result)
+    # only the matching root context is recorded, without spans
+    assert len(kept) == 1
+    assert kept[0]['context'] == '68a2e60f95765e29fbb951313e873079'
+    assert kept[0]['events']['tls::protocol_version'] == 770
+    assert 'spans' not in kept[0]
 
 
-def test_root_context_and_span_matched():
+def test_latest_audit_log_review_example():
     # the worked example from the review: with both filters, the root
-    # context and the tls::verify span are recorded, while the nested
-    # pk::verify span and the pk::generate span are not
+    # context and the tls::verify span are recorded, the nested pk::verify
+    # span and the pk::generate span are dropped
     filters.add_filter(
         Specs.crau_query,
         ['"tls::protocol_version": 771', '"tls::signature_algorithm": 1027'],
     )
     result = latest_audit_log(_broker(REVIEW_EXAMPLE))
-    records = _records(result)
-    assert len(records) == 2
-    assert records[0]['context'] == 'ab3009a2961caabd59fca42c493774b2'
-    assert records[0]['parent'] is None
-    assert records[1]['context'] == 'edbca1e04892bb7716be18e5d7958b77'
-    assert records[1]['parent'] == 'ab3009a2961caabd59fca42c493774b2'
-    assert records[1]['events']['tls::signature_algorithm'] == 1027
-    recorded = [r['context'] for r in records]
+    kept = _records(result)
+    assert len(kept) == 1
+    root = kept[0]
+    assert root['context'] == 'ab3009a2961caabd59fca42c493774b2'
+    assert len(root['spans']) == 1
+    span = root['spans'][0]
+    assert span['context'] == 'edbca1e04892bb7716be18e5d7958b77'
+    assert span['events']['tls::signature_algorithm'] == 1027
+    assert 'spans' not in span
+    recorded = [root['context'], span['context']]
     assert 'c2ad7cc8e379b76e6c268a79740ccc9d' not in recorded
     assert '882ec752be1c9ba0b39036162810474f' not in recorded
 
 
-def test_span_matched_without_parent():
-    # a matching span is recorded even when its parent does not match
-    filters.add_filter(Specs.crau_query, '"tls::signature_algorithm": 1027')
+def test_latest_audit_log_span_matched_without_parent_match():
+    # a matching span keeps its ancestors as containers, even when the
+    # ancestors themselves do not match any filter
+    filters.add_filter(Specs.crau_query, '"pk::algorithm": "EC/ECDSA"')
     result = latest_audit_log(_broker(REVIEW_EXAMPLE))
-    records = _records(result)
-    assert len(records) == 1
-    assert records[0]['context'] == 'edbca1e04892bb7716be18e5d7958b77'
-    # the parent id is kept even though the parent is not recorded
-    assert records[0]['parent'] == 'ab3009a2961caabd59fca42c493774b2'
+    kept = _records(result)
+    assert len(kept) == 1
+    root = kept[0]
+    assert root['context'] == 'ab3009a2961caabd59fca42c493774b2'
+    verify = root['spans'][0]
+    assert verify['context'] == 'edbca1e04892bb7716be18e5d7958b77'
+    assert verify['spans'][0]['events']['pk::algorithm'] == 'EC/ECDSA'
+    # the non-matching sibling span is dropped
+    assert len(root['spans']) == 1
 
 
-def test_no_matched_record():
+def test_latest_audit_log_no_matched_record():
     filters.add_filter(Specs.crau_query, '"tls::protocol_version": 999')
     with pytest.raises(SkipComponent):
         latest_audit_log(_broker(CRAU_QUERY_RAW))
 
 
-def test_latest_records_kept_on_cap():
+def test_latest_audit_log_cap():
     # 250 matching contexts: the newest 200 are recorded
     contexts = [
         {
@@ -221,78 +225,78 @@ def test_latest_records_kept_on_cap():
     ]
     filters.add_filter(Specs.crau_query, '"tls::protocol_version": 772')
     result = latest_audit_log(_broker(json.dumps(contexts)))
-    records = _records(result)
-    assert len(records) == MAX_ITEMS
-    assert records[0]['context'] == 'c249'
-    assert records[-1]['context'] == 'c50'
-    assert 'c49' not in [r['context'] for r in records]
+    kept = _records(result)
+    assert len(kept) == MAX_ITEMS
+    assert kept[0]['context'] == 'c249'
+    assert kept[-1]['context'] == 'c50'
+    assert 'c49' not in [c['context'] for c in kept]
 
 
-def test_cap_counts_only_matched_records():
-    # 100 contexts without a match precede 150 matching spans: the cap
-    # applies to the records that match, not to the raw contexts
-    contexts = [
-        {
-            'context': 'd%d' % i,
+def test_latest_audit_log_cap_truncates_tree():
+    # 199 matching single-item contexts (newest first), then the oldest
+    # context whose tree holds 4 matching items: only the root of the
+    # tree fits the remaining budget of 1 and its spans are cut
+    def context(cid, start, extra_spans=0):
+        return {
+            'context': cid,
             'origin': '63cbea55b45c409d713de2b5da007ec4a717acd9',
             'executable': 'curl',
-            'start': float(i),
-            'end': float(i),
+            'start': float(start),
+            'end': float(start),
             'events': {'name': 'tls::handshake_client', 'tls::protocol_version': 771},
             'spans': [
                 {
-                    'context': 'e%d' % i,
+                    'context': '%s_%d' % (cid, j),
                     'origin': '63cbea55b45c409d713de2b5da007ec4a717acd9',
                     'executable': 'curl',
-                    'start': float(i),
-                    'end': float(i),
+                    'start': float(start),
+                    'end': float(start),
                     'events': {'name': 'pk::derive', 'pk::algorithm': 'X25519'},
                 }
+                for j in range(extra_spans)
             ],
         }
-        for i in range(100)
-    ]
-    # only the pk::derive spans match
-    filters.add_filter(Specs.crau_query, '"pk::algorithm": "X25519"')
+
+    contexts = [context('s%d' % i, i) for i in range(1, 200)]
+    contexts.append(context('big', 0, extra_spans=3))
+    filters.add_filter(
+        Specs.crau_query,
+        ['"tls::protocol_version": 771', '"pk::algorithm": "X25519"'],
+    )
     result = latest_audit_log(_broker(json.dumps(contexts)))
-    records = _records(result)
-    assert len(records) == 100
-    assert all(r['events']['name'] == 'pk::derive' for r in records)
-    # newest first
-    assert records[0]['context'] == 'e99'
+    kept = _records(result)
+    assert len(kept) == MAX_ITEMS
+    assert sum(_count(c) for c in kept) == MAX_ITEMS
+    truncated = kept[-1]
+    assert truncated['context'] == 'big'
+    assert 'spans' not in truncated
 
 
-def test_empty_log():
+def test_latest_audit_log_empty_log():
     filters.add_filter(Specs.crau_query, '"tls::protocol_version": 772')
     with pytest.raises(SkipComponent):
         latest_audit_log(_broker('[]'))
 
 
-def test_empty_output():
+def test_latest_audit_log_empty_output():
     filters.add_filter(Specs.crau_query, '"tls::protocol_version": 772')
     with pytest.raises(SkipComponent):
         latest_audit_log(_broker(None))
 
 
-def test_command_failed():
-    filters.add_filter(Specs.crau_query, '"tls::protocol_version": 772')
-    with pytest.raises(SkipComponent):
-        latest_audit_log(_broker(CRAU_QUERY_RAW, rc=1))
-
-
-def test_invalid_json():
+def test_latest_audit_log_invalid_json():
     filters.add_filter(Specs.crau_query, '"tls::protocol_version": 772')
     with pytest.raises(SkipComponent):
         latest_audit_log(_broker(INVALID_JSON))
 
 
-def test_not_a_list():
+def test_latest_audit_log_not_a_list():
     filters.add_filter(Specs.crau_query, '"tls::protocol_version": 772')
     with pytest.raises(SkipComponent):
         latest_audit_log(_broker(NOT_A_LIST))
 
 
-def test_not_objects():
+def test_latest_audit_log_not_objects():
     filters.add_filter(Specs.crau_query, '"tls::protocol_version": 772')
     with pytest.raises(SkipComponent):
         latest_audit_log(_broker('[1, 2]'))
@@ -300,48 +304,81 @@ def test_not_objects():
         latest_audit_log(_broker('[null]'))
 
 
-def test_iter_contexts():
-    assert list(_iter_contexts('[1, 2]')) == [1, 2]
-    assert list(_iter_contexts('[ {"a": 1}, [] ]')) == [{'a': 1}, []]
-    assert list(_iter_contexts('[]')) == []
-    assert list(_iter_contexts('  [ ]  ')) == []
+def test_latest_audit_log_valid_json_array_output():
+    # one context per line, the whole content is a valid JSON array
+    filters.add_filter(
+        Specs.crau_query,
+        ['"tls::protocol_version": 770', '"tls::curve": "x25519"'],
+    )
+    result = latest_audit_log(_broker(CRAU_QUERY_RAW))
+    assert result.content[0] == '['
+    assert result.content[-1] == ']'
+    assert len(result.content) == 4  # '[' + 2 contexts + ']'
+    assert all(len(line) < 1048576 for line in result.content)
+    kept = _records(result)
+    # the 770 context matches directly; the 772 context is kept as the
+    # ancestor of its matching key_exchange span
+    assert len(kept) == 2
+    assert kept[0]['context'] == '9af3939c1656ed52233d86128e2588fd'
+    assert kept[0]['spans'][0]['events']['tls::curve'] == 'x25519'
+    assert kept[1]['events']['tls::protocol_version'] == 770
 
 
-def test_iter_contexts_malformed():
-    with pytest.raises(ValueError):
-        list(_iter_contexts('{"a": 1}'))
-    with pytest.raises(ValueError):
-        list(_iter_contexts('[1, 2'))
-    with pytest.raises(ValueError):
-        list(_iter_contexts('[1 2]'))
+def test_latest_audit_log_newest_first():
+    filters.add_filter(Specs.crau_query, '"tls::protocol_version": 770')
+    contexts = [
+        {
+            'context': 'old',
+            'origin': '63cbea55b45c409d713de2b5da007ec4a717acd9',
+            'executable': 'curl',
+            'start': 1.0,
+            'end': 1.0,
+            'events': {'name': 'tls::handshake_client', 'tls::protocol_version': 770},
+        },
+        {
+            'context': 'new',
+            'origin': '63cbea55b45c409d713de2b5da007ec4a717acd9',
+            'executable': 'curl',
+            'start': 2.0,
+            'end': 2.0,
+            'events': {'name': 'tls::handshake_client', 'tls::protocol_version': 770},
+        },
+    ]
+    result = latest_audit_log(_broker(json.dumps(contexts)))
+    kept = _records(result)
+    assert [c['context'] for c in kept] == ['new', 'old']
 
 
-def test_iter_items_flattens_tree():
-    context = json.loads(REVIEW_EXAMPLE)[0]
-    items = list(_iter_items(context))
-    assert len(items) == 4
-    # the root has no parent, spans point at their enclosing span
-    assert items[0]['context'] == 'ab3009a2961caabd59fca42c493774b2'
-    assert items[0]['parent'] is None
-    assert items[1]['context'] == 'edbca1e04892bb7716be18e5d7958b77'
-    assert items[1]['parent'] == 'ab3009a2961caabd59fca42c493774b2'
-    assert items[2]['context'] == 'c2ad7cc8e379b76e6c268a79740ccc9d'
-    assert items[2]['parent'] == 'edbca1e04892bb7716be18e5d7958b77'
-    assert items[3]['context'] == '882ec752be1c9ba0b39036162810474f'
-    assert items[3]['parent'] == 'ab3009a2961caabd59fca42c493774b2'
-    # no nested spans are left in the flattened records
-    assert all('spans' not in item for item in items)
+def test_filtered():
+    item = json.loads(REVIEW_EXAMPLE)[0]
+    flts = ['"tls::protocol_version": 771']
+    kept = _filtered(item, flts)
+    # the matching root without any span
+    assert kept['context'] == 'ab3009a2961caabd59fca42c493774b2'
+    assert 'spans' not in kept
+    # nothing matches
+    assert _filtered(item, ['"tls::protocol_version": 999']) is None
+    # a nested span keeps its ancestors
+    kept = _filtered(item, ['"pk::algorithm": "EC/ECDSA"'])
+    assert kept['spans'][0]['spans'][0]['events']['pk::algorithm'] == 'EC/ECDSA'
+    assert len(kept['spans']) == 1
 
 
-def test_iter_items_without_spans():
-    context = {
-        'context': 'leaf',
-        'origin': '63cbea55b45c409d713de2b5da007ec4a717acd9',
-        'executable': 'gnutls-cli',
-        'start': 1790151001.942579,
-        'end': 1790151001.942579,
-        'events': {'name': 'tls::handshake_client'},
-    }
-    items = list(_iter_items(context))
-    assert len(items) == 1
-    assert items[0]['parent'] is None
+def test_count():
+    item = json.loads(REVIEW_EXAMPLE)[0]
+    assert _count(item) == 4
+
+
+def test_truncate():
+    item = _filtered(
+        json.loads(REVIEW_EXAMPLE)[0],
+        ['"tls::protocol_version": 771', '"pk::algorithm": "EC/ECDSA"',
+         '"tls::signature_algorithm": 1027'],
+    )
+    # root + tls::verify + pk::verify match; pk::generate is dropped
+    assert _count(item) == 3
+    trimmed, used = _truncate(item, 2)
+    assert used == 2
+    # the root and its first span fit the budget, the nested span is cut
+    assert len(trimmed['spans']) == 1
+    assert 'spans' not in trimmed['spans'][0]
