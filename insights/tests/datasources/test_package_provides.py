@@ -1,3 +1,6 @@
+import os
+from unittest.mock import patch
+
 import pytest
 
 from collections import defaultdict
@@ -143,6 +146,30 @@ PS_EO_CMD = """
 333083     2    1 /home/user3/apps/pycharm-2021.1.1/jbr/bin/java -classpath /home/user3/apps/pycharm-2021.1.1/lib/bootstrap.jar:/home/user3/apps/pycharm-2021.1.1/lib/util.jar:/home/user3/apps/pycharm-2021.1.1/lib/jdom.jar:/home/user3/apps/pycharm-2021.1.1/lib/log4j.jar:/home/user3/apps/pycharm-2021.1.1/lib/jna.jar -Xms128m -Xmx2048m -XX:ReservedCodeCacheSize=512m -XX:+UseG1GC -XX:SoftRefLRUPolicyMSPerMB=50 -XX:CICompilerCount=2 -XX:+HeapDumpOnOutOfMemoryError -XX:-OmitStackTraceInFastThrow -ea -Dsun.io.useCanonCaches=false -Djdk.http.auth.tunneling.disabledSchemes="" -Djdk.attach.allowAttachSelf=true -Djdk.module.illegalAccess.silent=true -Dkotlinx.coroutines.debug=off -Dsun.tools.attach.tmp.only=true -XX:ErrorFile=/home/user3/java_error_in_pycharm_%p.log -XX:HeapDumpPath=/home/user3/java_error_in_pycharm_.hprof -Didea.vendor.name=JetBrains -Didea.paths.selector=PyCharm2021.1 -Djb.vmOptionsFile=/home/user3/.config/JetBrains/PyCharm2021.1/pycharm64.vmoptions -Didea.platform.prefix=Python com.intellij.idea.Main
 """
 
+
+def fake_realpath(path):
+    special = {}
+    return special[path] if path in special else path
+
+
+def fake_lstat(path):
+    # returns file-like mode also for dirs; it does not matter in the current implementation
+    return os.stat_result(
+        (
+            0o100755,  # mode
+            None,  # ino
+            None,  # dev
+            None,  # nlink
+            0,  # uid
+            1000,  # gid
+            1,  # size
+            None,  # atime
+            None,  # mtime
+            None,  # ctime
+        )
+    )
+
+
 EXPECTED = DatasourceProvider(
     "\n".join(
         [
@@ -162,7 +189,10 @@ def test_cmd_and_pkg():
     broker[HostContext] = FakeContext()
     broker[Ps] = ps
 
-    result = cmd_and_pkg(broker)
+    with patch('os.path.realpath', fake_realpath):
+        with patch('os.lstat', fake_lstat):
+            result = cmd_and_pkg(broker)
+
     assert result is not None
     assert sorted(result.content) == sorted(EXPECTED.content)
 
