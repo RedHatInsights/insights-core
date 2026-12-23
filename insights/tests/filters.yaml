@@ -50,6 +50,10 @@ insights.specs.Specs.container_vsftpd_conf:
   local_enable: 10
 insights.specs.Specs.corosync:
   COROSYNC_OPTIONS: 10
+insights.specs.Specs.crau_query:
+  '"tls::protocol_version": 768': 200
+  '"tls::protocol_version": 769': 200
+  '"tls::protocol_version": 770': 200
 insights.specs.Specs.crictl_logs:
   WARNING: 1
 insights.specs.Specs.cron_daily_rhsmd:
