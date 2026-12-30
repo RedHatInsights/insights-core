@@ -135,7 +135,7 @@ def _broker(content):
 
 
 def _records(result):
-    return json.loads('\n'.join(result.content))
+    return [json.loads(line) for line in result.content if line.strip()]
 
 
 @pytest.fixture(autouse=True)
@@ -304,16 +304,18 @@ def test_latest_audit_log_not_objects():
         latest_audit_log(_broker('[null]'))
 
 
-def test_latest_audit_log_valid_json_array_output():
-    # one context per line, the whole content is a valid JSON array
+def test_latest_audit_log_json_lines_output():
+    # one independent JSON context per line, without any array wrapper:
+    # a line dropped by the analysis-phase filtering removes only its own
+    # context and never malforms the output
     filters.add_filter(
         Specs.crau_query,
         ['"tls::protocol_version": 770', '"tls::curve": "x25519"'],
     )
     result = latest_audit_log(_broker(CRAU_QUERY_RAW))
-    assert result.content[0] == '['
-    assert result.content[-1] == ']'
-    assert len(result.content) == 4  # '[' + 2 contexts + ']'
+    assert len(result.content) == 2
+    assert all(line.startswith('{') and line.endswith('}') for line in result.content)
+    assert all(json.loads(line) for line in result.content)
     assert all(len(line) < 1048576 for line in result.content)
     kept = _records(result)
     # the 770 context matches directly; the 772 context is kept as the
@@ -322,6 +324,62 @@ def test_latest_audit_log_valid_json_array_output():
     assert kept[0]['context'] == '9af3939c1656ed52233d86128e2588fd'
     assert kept[0]['spans'][0]['events']['tls::curve'] == 'x25519'
     assert kept[1]['events']['tls::protocol_version'] == 770
+
+
+def test_latest_audit_log_cap_drops_non_matching_parent():
+    # with the budget nearly exhausted, a context kept only for its
+    # matching span does not fit: it is dropped whole instead of being
+    # recorded as a parent that matches nothing on its own, and the next
+    # context that fits is recorded
+    def context(cid, start, matching_root=True, matching_span=False):
+        record = {
+            'context': cid,
+            'origin': '63cbea55b45c409d713de2b5da007ec4a717acd9',
+            'executable': 'curl',
+            'start': float(start),
+            'end': float(start),
+            'events': (
+                {'name': 'tls::handshake_client', 'tls::protocol_version': 771}
+                if matching_root else
+                {'name': 'pk::derive', 'pk::algorithm': 'RSA'}
+            ),
+        }
+        if matching_span:
+            record['spans'] = [{
+                'context': '%s_span' % cid,
+                'origin': '63cbea55b45c409d713de2b5da007ec4a717acd9',
+                'executable': 'curl',
+                'start': float(start),
+                'end': float(start),
+                'events': {'name': 'tls::handshake_client', 'tls::protocol_version': 771},
+            }]
+        return record
+
+    contexts = [context('s%d' % i, i) for i in range(1, 200)]
+    # 2 items, only the span matches; processed when the budget is 1
+    contexts.append(context('spanonly', 0.5, matching_root=False, matching_span=True))
+    # 1 matching item, fits the remaining budget of 1
+    contexts.append(context('last', 0.25))
+    filters.add_filter(Specs.crau_query, '"tls::protocol_version": 771')
+    result = latest_audit_log(_broker(json.dumps(contexts)))
+    kept = _records(result)
+    assert len(kept) == MAX_ITEMS
+    assert sum(_count(c) for c in kept) == MAX_ITEMS
+    contexts_recorded = [c['context'] for c in kept]
+    # the non-fitting parent is dropped whole, span included
+    assert 'spanonly' not in contexts_recorded
+    assert 'spanonly_span' not in [
+        s['context'] for c in kept for s in c.get('spans') or []
+    ]
+    # the next context that fits is recorded instead
+    assert contexts_recorded[-1] == 'last'
+
+
+def test_latest_audit_log_command_failed():
+    # a missing/failed raw spec skips the datasource instead of raising
+    filters.add_filter(Specs.crau_query, '"tls::protocol_version": 772')
+    with pytest.raises(SkipComponent):
+        latest_audit_log({})
 
 
 def test_latest_audit_log_newest_first():
